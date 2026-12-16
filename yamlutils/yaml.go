@@ -23,6 +23,80 @@ import (
 	yaml "gopkg.in/yaml.v3"
 )
 
+// Bounds on YAML anchor/alias expansion.
+//
+// gopkg.in/yaml.v3 enforces these when decoding into Go values, but that guard is
+// coupled to the library's own tree walk: when we decode into a low-level [yaml.Node]
+// (to preserve key order) and expand aliases ourselves in [yamlWalker.node], we bypass
+// it. We therefore reproduce it here, with the same constants and ratio schedule as the
+// library's decoder (see gopkg.in/yaml.v3 decode.go, "excessive aliasing").
+const (
+	aliasCountThreshold  = 100
+	decodeCountThreshold = 1000
+
+	// 400,000 decode operations is ~500kb of dense object declarations, or
+	// ~5kb of dense object declarations with 10000% alias expansion.
+	aliasRatioRangeLow = 400000
+	// 4,000,000 decode operations is ~5MB of dense object declarations.
+	aliasRatioRangeHigh = 4000000
+	aliasRatioRange     = float64(aliasRatioRangeHigh - aliasRatioRangeLow)
+
+	// tolerated share of alias-driven decodes: from aliasRatioSmall (small/medium documents)
+	// down to aliasRatioLarge (very large ones), interpolated with slope aliasRatioSlope.
+	aliasRatioSmall = 0.99
+	aliasRatioLarge = 0.10
+	aliasRatioSlope = aliasRatioSmall - aliasRatioLarge
+)
+
+// errExcessiveAliasing is returned when anchor/alias expansion is disproportionate to the
+// size of the document, i.e. an "alias bomb".
+var errExcessiveAliasing = fmt.Errorf("document contains excessive aliasing: %w", ErrYAML)
+
+// allowedAliasRatio scales the tolerated share of alias-driven decode operations from 99%
+// for small-to-medium documents down to 10% for very large ones, mirroring gopkg.in/yaml.v3.
+func allowedAliasRatio(decodeCount int) float64 {
+	switch {
+	case decodeCount <= aliasRatioRangeLow:
+		return aliasRatioSmall
+	case decodeCount >= aliasRatioRangeHigh:
+		return aliasRatioLarge
+	default:
+		return aliasRatioSmall - aliasRatioSlope*(float64(decodeCount-aliasRatioRangeLow)/aliasRatioRange)
+	}
+}
+
+// yamlWalker carries the state needed to bound a single YAML-tree traversal:
+// anchor/alias expansion accounting and cycle detection.
+//
+// A fresh walker is created per top-level conversion; it is threaded (not copied) through
+// the whole recursive walk so its counters accumulate across the entire document.
+type yamlWalker struct {
+	decodeCount int
+	aliasCount  int
+	aliasDepth  int
+	aliases     map[*yaml.Node]bool // anchors currently being expanded, for cycle detection
+}
+
+func newYAMLWalker() *yamlWalker {
+	return &yamlWalker{aliases: make(map[*yaml.Node]bool)}
+}
+
+// account records one processed node and fails if alias expansion has become excessive.
+func (w *yamlWalker) account() error {
+	w.decodeCount++
+	if w.aliasDepth > 0 {
+		w.aliasCount++
+	}
+
+	if w.aliasCount > aliasCountThreshold &&
+		w.decodeCount > decodeCountThreshold &&
+		float64(w.aliasCount)/float64(w.decodeCount) > allowedAliasRatio(w.decodeCount) {
+		return errExcessiveAliasing
+	}
+
+	return nil
+}
+
 // YAMLToJSON converts a YAML document into JSON bytes.
 //
 // Note: a YAML document is the output from a [yaml.Marshaler], e.g a pointer to a [yaml.Node].
@@ -53,43 +127,71 @@ func BytesToYAMLDoc(data []byte) (interface{}, error) {
 	return &document, nil
 }
 
-func yamlNode(root *yaml.Node) (interface{}, error) {
+func (w *yamlWalker) node(root *yaml.Node) (interface{}, error) {
+	if err := w.account(); err != nil {
+		return nil, err
+	}
+
 	switch root.Kind {
 	case yaml.DocumentNode:
-		return yamlDocument(root)
+		return w.document(root)
 	case yaml.SequenceNode:
-		return yamlSequence(root)
+		return w.sequence(root)
 	case yaml.MappingNode:
-		return yamlMapping(root)
+		return w.mapping(root)
 	case yaml.ScalarNode:
 		return yamlScalar(root)
 	case yaml.AliasNode:
-		return yamlNode(root.Alias)
+		return w.alias(root)
 	default:
 		return nil, fmt.Errorf("unsupported YAML node type: %v: %w", root.Kind, ErrYAML)
 	}
 }
 
-func yamlDocument(node *yaml.Node) (interface{}, error) {
+// alias resolves an anchor reference, expanding the anchored subtree. It detects cycles
+// (an anchor whose expansion transitively references itself) and accounts the expansion
+// against the alias-bomb budget via [yamlWalker.aliasDepth].
+func (w *yamlWalker) alias(node *yaml.Node) (interface{}, error) {
+	if node.Alias == nil {
+		return nil, fmt.Errorf("invalid YAML alias node %q: %w", node.Value, ErrYAML)
+	}
+	if w.aliases[node.Alias] {
+		return nil, fmt.Errorf("anchor %q contains itself: %w", node.Value, ErrYAML)
+	}
+
+	w.aliases[node.Alias] = true
+	w.aliasDepth++
+	out, err := w.node(node.Alias)
+	w.aliasDepth--
+	delete(w.aliases, node.Alias)
+
+	return out, err
+}
+
+func (w *yamlWalker) document(node *yaml.Node) (interface{}, error) {
 	if len(node.Content) != 1 {
 		return nil, fmt.Errorf("unexpected YAML Document node content length: %d: %w", len(node.Content), ErrYAML)
 	}
-	return yamlNode(node.Content[0])
+	return w.node(node.Content[0])
 }
 
-func yamlMapping(node *yaml.Node) (interface{}, error) {
+func (w *yamlWalker) mapping(node *yaml.Node) (interface{}, error) {
 	const sensibleAllocDivider = 2
 	m := make(YAMLMapSlice, len(node.Content)/sensibleAllocDivider)
 
 	var j int
 	for i := 0; i < len(node.Content); i += 2 {
+		if err := w.account(); err != nil { // account the key node
+			return nil, err
+		}
+
 		var nmi YAMLMapItem
 		k, err := yamlStringScalarC(node.Content[i])
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode YAML map key: %w: %w", err, ErrYAML)
 		}
 		nmi.Key = k
-		v, err := yamlNode(node.Content[i+1])
+		v, err := w.node(node.Content[i+1])
 		if err != nil {
 			return nil, fmt.Errorf("unable to process YAML map value for key %q: %w: %w", k, err, ErrYAML)
 		}
@@ -100,12 +202,12 @@ func yamlMapping(node *yaml.Node) (interface{}, error) {
 	return m, nil
 }
 
-func yamlSequence(node *yaml.Node) (interface{}, error) {
+func (w *yamlWalker) sequence(node *yaml.Node) (interface{}, error) {
 	s := make([]interface{}, 0)
 
 	for i := 0; i < len(node.Content); i++ {
 
-		v, err := yamlNode(node.Content[i])
+		v, err := w.node(node.Content[i])
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode YAML sequence value: %w: %w", err, ErrYAML)
 		}
@@ -199,9 +301,9 @@ func transformData(input interface{}) (out interface{}, err error) {
 
 	switch in := input.(type) {
 	case yaml.Node:
-		return yamlNode(&in)
+		return newYAMLWalker().node(&in)
 	case *yaml.Node:
-		return yamlNode(in)
+		return newYAMLWalker().node(in)
 	case map[interface{}]interface{}:
 		o := make(YAMLMapSlice, 0, len(in))
 		for ke, va := range in {
